@@ -516,7 +516,7 @@ app.ontoolinput = ({ arguments: args }) => {
       } else {
         pendingFallback = { fileName, resUri };
       }
-    }, 2500);
+    }, 4500);
   } else if (args?.path) {
     state.filename = args.path;
     state.status = 'loading';

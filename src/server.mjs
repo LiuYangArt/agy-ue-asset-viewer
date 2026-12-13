@@ -18,12 +18,12 @@ import {
   focusPath,
   getProjectRoots,
   openAssetEditor,
+  resolveAndFocusByName,
 } from './ue-remote.mjs';
 import {
-  buildProjectIndex,
   computeFileHash,
   detectLocalProjectRoots,
-  findAssetsByFilename,
+  findAssetsByFilenameAsync,
   getFileSizeSafe,
   normalizeUePath,
   resolveDiskPathForUePath,
@@ -117,13 +117,59 @@ function recordConversationAsset(conversationId, info) {
 
 loadConversationState();
 
-// Cache of known UE editors: nodeId -> { nodeId, projectName, projectDir, contentDir, engineContentDir, pluginRoots }
+// Cache of known UE editors & fast lookup caches
 const editorRootsCache = new Map();
+const resolvedFilenameCache = new Map(); // nodeId -> Map<lowerName, match>
+const lastCandidatesByFilename = new Map(); // lowerName -> { savedAt, candidates }
+let cachedNodes = [];
+let nodesCachedAt = 0;
+let discoverNodesPromise = null;
 let cachedEditors = [];
 let editorsCachedAt = 0;
 let discoverPromise = null;
 const EDITORS_TTL_MS = 60_000;
+const CANDIDATES_TTL_MS = 120_000;
 let cachedHtml = null;
+
+function clearUeCaches() {
+  cachedNodes = [];
+  nodesCachedAt = 0;
+  cachedEditors = [];
+  editorsCachedAt = 0;
+  editorRootsCache.clear();
+  resolvedFilenameCache.clear();
+}
+
+function getProjectMountsForRoots(roots) {
+  if (!roots) return [];
+  const mounts = ['/Game'];
+  if (Array.isArray(roots.pluginRoots)) {
+    for (const pr of roots.pluginRoots) {
+      if (pr?.mountName) mounts.push(`/${pr.mountName}`);
+    }
+  }
+  return mounts;
+}
+
+function cacheResolvedAsset(nodeId, filenameLower, match) {
+  if (!nodeId || !filenameLower || !match?.packagePath) return;
+  let perNode = resolvedFilenameCache.get(nodeId);
+  if (!perNode) {
+    perNode = new Map();
+    resolvedFilenameCache.set(nodeId, perNode);
+  }
+  perNode.set(filenameLower, match);
+}
+
+function getCachedResolvedAsset(nodeId, filenameLower) {
+  if (!nodeId || !filenameLower) return null;
+  return resolvedFilenameCache.get(nodeId)?.get(filenameLower) || null;
+}
+
+function deleteCachedResolvedAsset(nodeId, filenameLower) {
+  if (!nodeId || !filenameLower) return;
+  resolvedFilenameCache.get(nodeId)?.delete(filenameLower);
+}
 
 function loadViewerHtml() {
   if (process.env.UE_ASSET_VIEWER_HTML) {
@@ -135,6 +181,26 @@ function loadViewerHtml() {
   return cachedHtml;
 }
 
+async function getDiscoveredNodes({ forceRefresh = false } = {}) {
+  if (!forceRefresh && cachedNodes.length > 0 && Date.now() - nodesCachedAt < EDITORS_TTL_MS) {
+    return cachedNodes;
+  }
+  if (discoverNodesPromise) {
+    return discoverNodesPromise;
+  }
+  discoverNodesPromise = (async () => {
+    try {
+      const nodes = await discoverNodes({ timeoutMs: 600, settleMs: 20, retryMs: 180 });
+      cachedNodes = nodes;
+      nodesCachedAt = Date.now();
+      return nodes;
+    } finally {
+      discoverNodesPromise = null;
+    }
+  })();
+  return discoverNodesPromise;
+}
+
 async function getEditors({ forceRefresh = false } = {}) {
   if (!forceRefresh && cachedEditors.length > 0 && Date.now() - editorsCachedAt < EDITORS_TTL_MS) {
     return cachedEditors;
@@ -144,25 +210,27 @@ async function getEditors({ forceRefresh = false } = {}) {
   }
   discoverPromise = (async () => {
     try {
-      const nodes = await discoverNodes({ timeoutMs: 900, settleMs: 50 });
-      const editors = [];
-      for (const node of nodes) {
-        let roots = editorRootsCache.get(node.nodeId);
-        if (!roots) {
-          try {
-            roots = await getProjectRoots(node.nodeId);
-            editorRootsCache.set(node.nodeId, roots);
-          } catch (err) {
-            console.error('[ue-asset-viewer] getProjectRoots failed for', node.nodeId, err.message);
-            continue;
+      const nodes = await getDiscoveredNodes({ forceRefresh });
+      const resolved = await Promise.all(
+        nodes.map(async (node) => {
+          let roots = editorRootsCache.get(node.nodeId);
+          if (!roots) {
+            try {
+              roots = await getProjectRoots(node.nodeId, { connectTimeoutMs: 700 });
+              editorRootsCache.set(node.nodeId, roots);
+            } catch (err) {
+              console.error('[ue-asset-viewer] getProjectRoots failed for', node.nodeId, err.message);
+              return null;
+            }
           }
-        }
-        editors.push({
-          nodeId: node.nodeId,
-          engineVersion: node.engine_version || '',
-          ...roots,
-        });
-      }
+          return {
+            nodeId: node.nodeId,
+            engineVersion: node.engine_version || '',
+            ...roots,
+          };
+        }),
+      );
+      const editors = resolved.filter(Boolean);
       cachedEditors = editors;
       editorsCachedAt = Date.now();
       return editors;
@@ -173,15 +241,30 @@ async function getEditors({ forceRefresh = false } = {}) {
   return discoverPromise;
 }
 
+function enrichUeHit(hit, nodeId, roots) {
+  const packagePath = hit.packagePath;
+  const folderPath = hit.folderPath || (packagePath.includes('/') ? packagePath.slice(0, packagePath.lastIndexOf('/')) : '/Game');
+  const fsPath = resolveDiskPathForUePath(packagePath, roots) || '';
+  const isMap = Boolean(hit.isMap) || hit.assetClass === 'World' || fsPath.toLowerCase().endsWith('.umap');
+  return {
+    nodeId,
+    projectName: roots?.projectName || '',
+    packagePath,
+    folderPath,
+    fsPath: fsPath ? path.win32.normalize(fsPath) : '',
+    size: fsPath ? getFileSizeSafe(fsPath) : -1,
+    assetClass: hit.assetClass || (isMap ? 'World' : ''),
+    isMap,
+  };
+}
+
 async function focusPathWithRetry(nodeId, packagePath, { bringToFront = false, projectName = '' } = {}) {
   try {
-    const res = await focusPath(nodeId, packagePath, { bringToFront, connectTimeoutMs: 1200 });
+    const res = await focusPath(nodeId, packagePath, { bringToFront, connectTimeoutMs: 700 });
     return { res, nodeId, projectName };
   } catch (err) {
     // Cached nodeId may be stale (e.g. UE restarted); refresh once and retry
-    cachedEditors = [];
-    editorsCachedAt = 0;
-    editorRootsCache.clear();
+    clearUeCaches();
     const freshEditors = await getEditors({ forceRefresh: true });
     if (freshEditors.length === 0) {
       throw err;
@@ -200,57 +283,262 @@ function makeToolResponse(text, structuredContent, isError = false) {
   };
 }
 
+async function buildNoUeResponse(cleanName, resourceUri) {
+  const localRoots = detectLocalProjectRoots();
+  const localMatches = localRoots ? await findAssetsByFilenameAsync(cleanName, localRoots, { maxMs: 1200 }) : [];
+  const localCandidates = localMatches.map((m) => ({
+    projectName: localRoots.projectName,
+    packagePath: m.packagePath,
+    folderPath: m.packagePath.includes('/') ? m.packagePath.slice(0, m.packagePath.lastIndexOf('/')) : '/Game',
+    fsPath: path.win32.normalize(m.fsPath),
+    size: getFileSizeSafe(m.fsPath),
+    isMap: m.isMap,
+  }));
+  const msg = '未检测到运行中的 Unreal Engine 编辑器（请确认 UE 已打开且已开启 Python Remote Execution）';
+  return makeToolResponse(msg, {
+    status: 'no_ue',
+    filename: cleanName,
+    resourceUri: resourceUri || '',
+    localCandidates,
+    editors: [],
+    message: msg,
+  });
+}
+
+async function queryNodeAssetMatches(node, cleanName, { bringToFront = false, autoFocusSingle = false } = {}) {
+  const cachedRoots = editorRootsCache.get(node.nodeId) || null;
+  const res = await resolveAndFocusByName(node.nodeId, cleanName, {
+    bringToFront,
+    autoFocusSingle,
+    includeRoots: !cachedRoots,
+    projectMounts: cachedRoots ? getProjectMountsForRoots(cachedRoots) : null,
+    connectTimeoutMs: 700,
+  });
+  const roots = res.roots || cachedRoots || null;
+  if (res.roots) {
+    editorRootsCache.set(node.nodeId, res.roots);
+  }
+  const matches = (res.hits || []).map((h) => enrichUeHit(h, node.nodeId, roots));
+  return { res, roots, matches };
+}
+
 async function handleResolveAndFocusFile(filename, resourceUri, { bringToFront = false, forceRefresh = false } = {}) {
   const cleanName = path.basename(String(filename || ''));
-  const editors = await getEditors({ forceRefresh });
+  const cleanLower = cleanName.toLowerCase();
+  let nodes = await getDiscoveredNodes({ forceRefresh });
 
-  if (editors.length === 0) {
-    const localRoots = detectLocalProjectRoots();
-    const localCandidates = localRoots
-      ? findAssetsByFilename(cleanName, localRoots).map((m) => ({
-          projectName: localRoots.projectName,
-          packagePath: m.packagePath,
-          folderPath: m.packagePath.includes('/') ? m.packagePath.slice(0, m.packagePath.lastIndexOf('/')) : '/Game',
-          fsPath: path.win32.normalize(m.fsPath),
-          size: getFileSizeSafe(m.fsPath),
-          isMap: m.isMap,
-        }))
-      : [];
-    const msg = '未检测到运行中的 Unreal Engine 编辑器（请确认 UE 已打开且已开启 Python Remote Execution）';
-    return makeToolResponse(msg, {
-      status: 'no_ue',
-      filename: cleanName,
-      resourceUri: resourceUri || '',
-      localCandidates,
-      editors: [],
-      message: msg,
-    });
+  if (nodes.length === 0) {
+    return buildNoUeResponse(cleanName, resourceUri);
   }
 
-  const allMatches = [];
-  for (const ed of editors) {
-    const matches = findAssetsByFilename(cleanName, ed);
-    for (const m of matches) {
-      allMatches.push({
-        nodeId: ed.nodeId,
-        projectName: ed.projectName,
-        packagePath: m.packagePath,
-        folderPath: m.packagePath.includes('/') ? m.packagePath.slice(0, m.packagePath.lastIndexOf('/')) : '/Game',
-        fsPath: path.win32.normalize(m.fsPath),
-        size: getFileSizeSafe(m.fsPath),
-        isMap: m.isMap,
+  // Fast path A: single UE editor + previously resolved unique asset in memory cache (~40ms)
+  if (nodes.length === 1 && !forceRefresh) {
+    const node = nodes[0];
+    const cached = getCachedResolvedAsset(node.nodeId, cleanLower);
+    if (cached && (!cached.fsPath || fs.existsSync(cached.fsPath))) {
+      try {
+        const res = await focusPath(node.nodeId, cached.packagePath, {
+          bringToFront,
+          connectTimeoutMs: 650,
+        });
+        if (res.ok) {
+          const roots = editorRootsCache.get(node.nodeId);
+          const proj = cached.projectName || roots?.projectName || '';
+          const pkgPath = res.packagePath || cached.packagePath;
+          const msg = `已在 UE（${proj}）Content Browser 中定位：${pkgPath}`;
+          return makeToolResponse(msg, {
+            status: 'focused',
+            kind: res.kind || 'asset',
+            filename: cleanName,
+            resourceUri: resourceUri || '',
+            projectName: proj,
+            nodeId: node.nodeId,
+            asset: {
+              packagePath: pkgPath,
+              folderPath: res.folderPath || cached.folderPath,
+              fsPath: cached.fsPath,
+              assetClass: res.assetClass || cached.assetClass || (cached.isMap ? 'World' : ''),
+              isMap: cached.isMap || res.assetClass === 'World',
+            },
+            message: msg,
+          });
+        }
+        // Asset may have been moved/deleted; drop cached entry and fall through to AssetRegistry
+        deleteCachedResolvedAsset(node.nodeId, cleanLower);
+      } catch {
+        // Node may be stale (UE restarted); refresh nodes once and continue below
+        clearUeCaches();
+        nodes = await getDiscoveredNodes({ forceRefresh: true });
+        if (nodes.length === 0) {
+          return buildNoUeResponse(cleanName, resourceUri);
+        }
+      }
+    }
+  }
+
+  // Fast path B: single UE editor -> 1 combined RPC (AssetRegistry lookup + roots + direct focus)
+  if (nodes.length === 1) {
+    const runSingle = async (node) => queryNodeAssetMatches(node, cleanName, { bringToFront, autoFocusSingle: true });
+    let activeNode = nodes[0];
+    let queryResult;
+    try {
+      queryResult = await runSingle(activeNode);
+    } catch (err) {
+      clearUeCaches();
+      const freshNodes = await getDiscoveredNodes({ forceRefresh: true });
+      if (freshNodes.length === 0) {
+        return buildNoUeResponse(cleanName, resourceUri);
+      }
+      if (freshNodes.length > 1) {
+        nodes = freshNodes;
+      } else {
+        activeNode = freshNodes[0];
+        try {
+          queryResult = await runSingle(activeNode);
+        } catch (retryErr) {
+          const msg = `调用 UE 定位失败：${retryErr.message}`;
+          return makeToolResponse(msg, {
+            status: 'error',
+            filename: cleanName,
+            resourceUri: resourceUri || '',
+            nodeId: activeNode.nodeId,
+            message: msg,
+          });
+        }
+      }
+    }
+
+    if (queryResult) {
+      const { res, roots, matches } = queryResult;
+      const proj = roots?.projectName || '';
+      if (matches.length === 0) {
+        const msg = `在当前打开的 UE 工程（${proj || 'UE'}）中未找到 ${cleanName}`;
+        return makeToolResponse(msg, {
+          status: 'not_found',
+          filename: cleanName,
+          resourceUri: resourceUri || '',
+          editors: [{ nodeId: activeNode.nodeId, projectName: proj }],
+          message: msg,
+        });
+      }
+      if (matches.length === 1) {
+        const m = matches[0];
+        cacheResolvedAsset(activeNode.nodeId, cleanLower, m);
+        if (res.focused) {
+          const msg = `已在 UE（${m.projectName || proj}）Content Browser 中定位：${m.packagePath}`;
+          return makeToolResponse(msg, {
+            status: 'focused',
+            kind: 'asset',
+            filename: cleanName,
+            resourceUri: resourceUri || '',
+            projectName: m.projectName || proj,
+            nodeId: activeNode.nodeId,
+            asset: {
+              packagePath: m.packagePath,
+              folderPath: m.folderPath,
+              fsPath: m.fsPath,
+              assetClass: m.assetClass || (m.isMap ? 'World' : ''),
+              isMap: m.isMap,
+            },
+            message: msg,
+          });
+        }
+        try {
+          const { res: fRes, nodeId: focusedNodeId, projectName: focusedProj } = await focusPathWithRetry(
+            m.nodeId,
+            m.packagePath,
+            { bringToFront, projectName: m.projectName },
+          );
+          if (!fRes.ok) {
+            const msg = fRes.error || `无法在 UE 中定位 ${m.packagePath}`;
+            return makeToolResponse(msg, {
+              status: 'error',
+              filename: cleanName,
+              resourceUri: resourceUri || '',
+              projectName: focusedProj || m.projectName,
+              nodeId: focusedNodeId,
+              asset: m,
+              message: msg,
+            });
+          }
+          const finalProj = focusedProj || m.projectName;
+          const msg = `已在 UE（${finalProj}）Content Browser 中定位：${m.packagePath}`;
+          return makeToolResponse(msg, {
+            status: 'focused',
+            kind: fRes.kind || 'asset',
+            filename: cleanName,
+            resourceUri: resourceUri || '',
+            projectName: finalProj,
+            nodeId: focusedNodeId,
+            asset: {
+              packagePath: fRes.packagePath || m.packagePath,
+              folderPath: fRes.folderPath || m.folderPath,
+              fsPath: m.fsPath,
+              assetClass: fRes.assetClass || m.assetClass || (m.isMap ? 'World' : ''),
+              isMap: m.isMap || fRes.assetClass === 'World',
+            },
+            message: msg,
+          });
+        } catch (err) {
+          const msg = `调用 UE 定位失败：${err.message}`;
+          return makeToolResponse(msg, {
+            status: 'error',
+            filename: cleanName,
+            resourceUri: resourceUri || '',
+            projectName: m.projectName,
+            nodeId: m.nodeId,
+            asset: m,
+            message: msg,
+          });
+        }
+      }
+
+      lastCandidatesByFilename.set(cleanLower, { savedAt: Date.now(), candidates: matches });
+      const msg = `发现 ${matches.length} 个同名资产（${cleanName}），正在自动精确匹配或请从列表中选择。`;
+      return makeToolResponse(msg, {
+        status: 'ambiguous',
+        filename: cleanName,
+        resourceUri: resourceUri || '',
+        candidates: matches,
+        message: msg,
       });
     }
   }
 
+  // Multi-UE editor path: query all editors in parallel via AssetRegistry
+  const perNodeResults = await Promise.all(
+    nodes.map(async (node) => {
+      try {
+        return await queryNodeAssetMatches(node, cleanName, { autoFocusSingle: false });
+      } catch (err) {
+        console.error('[ue-asset-viewer] resolveAndFocusByName failed for', node.nodeId, err.message);
+        return null;
+      }
+    }),
+  );
+
+  const validResults = perNodeResults.filter(Boolean);
+  if (validResults.length === 0) {
+    return buildNoUeResponse(cleanName, resourceUri);
+  }
+
+  const allMatches = [];
+  const editorSummaries = [];
+  for (let i = 0; i < nodes.length; i += 1) {
+    const r = perNodeResults[i];
+    if (!r) continue;
+    editorSummaries.push({ nodeId: nodes[i].nodeId, projectName: r.roots?.projectName || '' });
+    allMatches.push(...r.matches);
+  }
+
   if (allMatches.length === 0) {
-    const names = editors.map((e) => e.projectName).join(', ');
-    const msg = `在当前打开的 UE 工程（${names}）中未找到 ${cleanName}`;
+    const names = editorSummaries.map((e) => e.projectName).filter(Boolean).join(', ');
+    const msg = `在当前打开的 UE 工程（${names || 'UE'}）中未找到 ${cleanName}`;
     return makeToolResponse(msg, {
       status: 'not_found',
       filename: cleanName,
       resourceUri: resourceUri || '',
-      editors: editors.map((e) => ({ nodeId: e.nodeId, projectName: e.projectName })),
+      editors: editorSummaries,
       message: msg,
     });
   }
@@ -276,6 +564,7 @@ async function handleResolveAndFocusFile(filename, resourceUri, { bringToFront =
         });
       }
       const proj = activeProject || m.projectName;
+      cacheResolvedAsset(activeNodeId, cleanLower, m);
       const msg = `已在 UE（${proj}）Content Browser 中定位：${m.packagePath}`;
       return makeToolResponse(msg, {
         status: 'focused',
@@ -288,7 +577,7 @@ async function handleResolveAndFocusFile(filename, resourceUri, { bringToFront =
           packagePath: res.packagePath || m.packagePath,
           folderPath: res.folderPath || m.folderPath,
           fsPath: m.fsPath,
-          assetClass: res.assetClass || (m.isMap ? 'World' : ''),
+          assetClass: res.assetClass || m.assetClass || (m.isMap ? 'World' : ''),
           isMap: m.isMap || res.assetClass === 'World',
         },
         message: msg,
@@ -307,6 +596,7 @@ async function handleResolveAndFocusFile(filename, resourceUri, { bringToFront =
     }
   }
 
+  lastCandidatesByFilename.set(cleanLower, { savedAt: Date.now(), candidates: allMatches });
   const msg = `发现 ${allMatches.length} 个同名资产（${cleanName}），正在自动精确匹配或请从列表中选择。`;
   return makeToolResponse(msg, {
     status: 'ambiguous',
@@ -319,74 +609,60 @@ async function handleResolveAndFocusFile(filename, resourceUri, { bringToFront =
 
 async function handleRestoreFileView(filename, resourceUri, savedEntry = null) {
   const cleanName = path.basename(String(filename || ''));
-  const editors = await getEditors({ forceRefresh: false });
 
-  if (editors.length === 0) {
-    if (savedEntry?.packagePath) {
-      const msg = `已恢复 ${savedEntry.packagePath} 视图（当前未检测到 UE，未自动切换）。`;
-      return makeToolResponse(msg, {
-        status: 'restored',
-        kind: 'asset',
-        filename: cleanName,
-        resourceUri: resourceUri || '',
-        projectName: savedEntry.projectName || '',
-        nodeId: savedEntry.nodeId || '',
-        asset: {
-          packagePath: savedEntry.packagePath,
-          folderPath: savedEntry.folderPath || '',
-          fsPath: savedEntry.fsPath || '',
-          assetClass: savedEntry.assetClass || (savedEntry.isMap ? 'World' : ''),
-          isMap: Boolean(savedEntry.isMap),
-        },
-        message: msg,
-      });
-    }
-    const localRoots = detectLocalProjectRoots();
-    const localCandidates = localRoots
-      ? findAssetsByFilename(cleanName, localRoots).map((m) => ({
-          projectName: localRoots.projectName,
-          packagePath: m.packagePath,
-          folderPath: m.packagePath.includes('/') ? m.packagePath.slice(0, m.packagePath.lastIndexOf('/')) : '/Game',
-          fsPath: path.win32.normalize(m.fsPath),
-          size: getFileSizeSafe(m.fsPath),
-          isMap: m.isMap,
-        }))
-      : [];
-    const msg = '未检测到运行中的 Unreal Engine 编辑器（请确认 UE 已打开且已开启 Python Remote Execution）';
+  // Instant restore from persisted session state without UE RPC or disk scan
+  if (savedEntry?.packagePath && (!savedEntry.fsPath || fs.existsSync(savedEntry.fsPath))) {
+    const msg = `已恢复 ${savedEntry.packagePath} 视图（切回会话不自动切到 UE，可点击下方按钮重新 Focus）。`;
     return makeToolResponse(msg, {
-      status: 'no_ue',
+      status: 'restored',
+      kind: 'asset',
       filename: cleanName,
       resourceUri: resourceUri || '',
-      localCandidates,
-      editors: [],
+      projectName: savedEntry.projectName || '',
+      nodeId: savedEntry.nodeId || '',
+      asset: {
+        packagePath: savedEntry.packagePath,
+        folderPath: savedEntry.folderPath || '',
+        fsPath: savedEntry.fsPath || '',
+        assetClass: savedEntry.assetClass || (savedEntry.isMap ? 'World' : ''),
+        isMap: Boolean(savedEntry.isMap),
+      },
       message: msg,
     });
   }
 
+  const nodes = await getDiscoveredNodes({ forceRefresh: false });
+  if (nodes.length === 0) {
+    return buildNoUeResponse(cleanName, resourceUri);
+  }
+
+  const perNodeResults = await Promise.all(
+    nodes.map(async (node) => {
+      try {
+        return await queryNodeAssetMatches(node, cleanName, { autoFocusSingle: false });
+      } catch {
+        return null;
+      }
+    }),
+  );
+
   const allMatches = [];
-  for (const ed of editors) {
-    const matches = findAssetsByFilename(cleanName, ed);
-    for (const m of matches) {
-      allMatches.push({
-        nodeId: ed.nodeId,
-        projectName: ed.projectName,
-        packagePath: m.packagePath,
-        folderPath: m.packagePath.includes('/') ? m.packagePath.slice(0, m.packagePath.lastIndexOf('/')) : '/Game',
-        fsPath: path.win32.normalize(m.fsPath),
-        size: getFileSizeSafe(m.fsPath),
-        isMap: m.isMap,
-      });
-    }
+  const editorSummaries = [];
+  for (let i = 0; i < nodes.length; i += 1) {
+    const r = perNodeResults[i];
+    if (!r) continue;
+    editorSummaries.push({ nodeId: nodes[i].nodeId, projectName: r.roots?.projectName || '' });
+    allMatches.push(...r.matches);
   }
 
   if (allMatches.length === 0) {
-    const names = editors.map((e) => e.projectName).join(', ');
-    const msg = `在当前打开的 UE 工程（${names}）中未找到 ${cleanName}`;
+    const names = editorSummaries.map((e) => e.projectName).filter(Boolean).join(', ');
+    const msg = `在当前打开的 UE 工程（${names || 'UE'}）中未找到 ${cleanName}`;
     return makeToolResponse(msg, {
       status: 'not_found',
       filename: cleanName,
       resourceUri: resourceUri || '',
-      editors: editors.map((e) => ({ nodeId: e.nodeId, projectName: e.projectName })),
+      editors: editorSummaries,
       message: msg,
     });
   }
@@ -406,6 +682,7 @@ async function handleRestoreFileView(filename, resourceUri, savedEntry = null) {
   if (picked) {
     const assetClass =
       (savedEntry?.packagePath === picked.packagePath && savedEntry?.assetClass) ||
+      picked.assetClass ||
       (picked.isMap ? 'World' : '');
     const msg = `已恢复 ${picked.packagePath} 视图（切回会话不自动切到 UE，可点击下方按钮重新 Focus）。`;
     return makeToolResponse(msg, {
@@ -426,6 +703,7 @@ async function handleRestoreFileView(filename, resourceUri, savedEntry = null) {
     });
   }
 
+  lastCandidatesByFilename.set(cleanName.toLowerCase(), { savedAt: Date.now(), candidates: allMatches });
   const msg = `发现 ${allMatches.length} 个同名资产（切回会话未自动切到 UE），请从下方选择要定位的一项。`;
   return makeToolResponse(msg, {
     status: 'ambiguous_manual',
@@ -927,48 +1205,65 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case 'ue_disambiguate_and_focus': {
         const filename = path.basename(String(args?.filename || ''));
+        const filenameLower = filename.toLowerCase();
         const targetHash = String(args?.sha256 || '').toLowerCase();
         const targetSize = typeof args?.size === 'number' ? args.size : -1;
-        const editors = await getEditors();
-        if (editors.length === 0) {
-          return makeToolResponse('未检测到运行中的 UE 编辑器', { status: 'no_ue', filename, message: '未检测到运行中的 UE 编辑器' });
-        }
-        const exactMatches = [];
-        for (const ed of editors) {
-          const matches = findAssetsByFilename(filename, ed);
-          for (const m of matches) {
-            if (targetSize >= 0 && getFileSizeSafe(m.fsPath) !== targetSize) continue;
-            try {
-              const { sha256 } = computeFileHash(m.fsPath);
-              if (sha256 === targetHash) {
-                exactMatches.push({
-                  nodeId: ed.nodeId,
-                  projectName: ed.projectName,
-                  packagePath: m.packagePath,
-                  folderPath: m.packagePath.includes('/') ? m.packagePath.slice(0, m.packagePath.lastIndexOf('/')) : '/Game',
-                  fsPath: path.win32.normalize(m.fsPath),
-                  size: getFileSizeSafe(m.fsPath),
-                  isMap: m.isMap,
-                });
-              }
-            } catch {}
+
+        let candidatePool = [];
+        const cachedCand = lastCandidatesByFilename.get(filenameLower);
+        if (cachedCand && Date.now() - cachedCand.savedAt < CANDIDATES_TTL_MS) {
+          candidatePool = cachedCand.candidates;
+        } else {
+          const nodes = await getDiscoveredNodes();
+          if (nodes.length === 0) {
+            return makeToolResponse('未检测到运行中的 UE 编辑器', { status: 'no_ue', filename, message: '未检测到运行中的 UE 编辑器' });
           }
+          const queried = await Promise.all(
+            nodes.map(async (node) => {
+              try {
+                return await queryNodeAssetMatches(node, filename, { autoFocusSingle: false });
+              } catch {
+                return null;
+              }
+            }),
+          );
+          for (const q of queried) {
+            if (q?.matches?.length) candidatePool.push(...q.matches);
+          }
+        }
+
+        const exactMatches = [];
+        for (const m of candidatePool) {
+          if (!m.fsPath) continue;
+          const fileSize = typeof m.size === 'number' && m.size >= 0 ? m.size : getFileSizeSafe(m.fsPath);
+          if (targetSize >= 0 && fileSize !== targetSize) continue;
+          try {
+            const { sha256 } = computeFileHash(m.fsPath);
+            if (sha256 === targetHash) {
+              exactMatches.push({
+                ...m,
+                size: fileSize,
+              });
+            }
+          } catch {}
         }
         if (exactMatches.length === 1) {
           const m = exactMatches[0];
-          const res = await focusPath(m.nodeId, m.packagePath, {
+          const { res, nodeId: activeNodeId, projectName: activeProj } = await focusPathWithRetry(m.nodeId, m.packagePath, {
             bringToFront: shouldBringToFront(args?.bringToFront !== false),
+            projectName: m.projectName,
           });
+          const proj = activeProj || m.projectName;
           if (res.ok && convId && filename) {
             recordConversationAsset(convId, {
-              filenameLower: filename.toLowerCase(),
+              filenameLower,
               packagePath: res.packagePath || m.packagePath,
               folderPath: res.folderPath || m.folderPath,
               fsPath: m.fsPath,
-              assetClass: res.assetClass || (m.isMap ? 'World' : ''),
+              assetClass: res.assetClass || m.assetClass || (m.isMap ? 'World' : ''),
               isMap: m.isMap || res.assetClass === 'World',
-              projectName: m.projectName,
-              nodeId: m.nodeId,
+              projectName: proj,
+              nodeId: activeNodeId,
             });
           }
           const msg = res.ok
@@ -978,13 +1273,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             status: res.ok ? 'focused' : 'error',
             kind: res.kind || 'asset',
             filename,
-            projectName: m.projectName,
-            nodeId: m.nodeId,
+            projectName: proj,
+            nodeId: activeNodeId,
             asset: {
               packagePath: res.packagePath || m.packagePath,
               folderPath: res.folderPath || m.folderPath,
               fsPath: m.fsPath,
-              assetClass: res.assetClass || (m.isMap ? 'World' : ''),
+              assetClass: res.assetClass || m.assetClass || (m.isMap ? 'World' : ''),
               isMap: m.isMap || res.assetClass === 'World',
             },
             message: msg,
@@ -997,7 +1292,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         return makeToolResponse(msg, {
           status: 'ambiguous_manual',
           filename,
-          candidates: exactMatches,
+          candidates: exactMatches.length > 0 ? exactMatches : candidatePool,
           message: msg,
         });
       }
@@ -1047,14 +1342,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  // Pre-warm UE discovery and project asset index in background (non-blocking)
+  // Pre-warm HTML buffer and lightweight UDP node discovery only (non-blocking, no TCP contention, no disk scan)
   void (async () => {
     try {
       loadViewerHtml();
-      const editors = await getEditors({ forceRefresh: true });
-      for (const ed of editors) {
-        buildProjectIndex(ed);
-      }
+      await getDiscoveredNodes({ forceRefresh: true });
     } catch (err) {
       console.error('[ue-asset-viewer] warmup skipped:', err.message);
     }

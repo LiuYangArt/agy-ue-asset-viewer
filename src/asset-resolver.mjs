@@ -82,6 +82,16 @@ export function buildProjectIndex(projectRoots) {
   return entry;
 }
 
+function lookupInIndex(byName, targetLower) {
+  let matches = byName.get(targetLower) || [];
+  if (matches.length === 0 && !targetLower.endsWith('.uasset') && !targetLower.endsWith('.umap')) {
+    const asUasset = byName.get(`${targetLower}.uasset`) || [];
+    const asUmap = byName.get(`${targetLower}.umap`) || [];
+    matches = [...asUasset, ...asUmap];
+  }
+  return matches;
+}
+
 export function findAssetsByFilename(filename, projectRoots) {
   const key = normSlashes(projectRoots.projectDir || projectRoots.contentDir || '').toLowerCase();
   const targetLower = path.basename(String(filename || '')).toLowerCase();
@@ -92,22 +102,82 @@ export function findAssetsByFilename(filename, projectRoots) {
     entry = buildProjectIndex(projectRoots);
   }
 
-  let matches = entry.byName.get(targetLower) || [];
+  let matches = lookupInIndex(entry.byName, targetLower);
   // Refresh if miss or any cached file disappeared
   const stale = matches.length === 0 || matches.some((m) => !fs.existsSync(m.fsPath));
   if (stale) {
     entry = buildProjectIndex(projectRoots);
-    matches = entry.byName.get(targetLower) || [];
-  }
-
-  // Also support stem-only lookup (e.g. "MI_Wood" without extension)
-  if (matches.length === 0 && !targetLower.endsWith('.uasset') && !targetLower.endsWith('.umap')) {
-    const asUasset = entry.byName.get(`${targetLower}.uasset`) || [];
-    const asUmap = entry.byName.get(`${targetLower}.umap`) || [];
-    matches = [...asUasset, ...asUmap];
+    matches = lookupInIndex(entry.byName, targetLower);
   }
 
   return matches.filter((m) => fs.existsSync(m.fsPath));
+}
+
+async function scanDirForTargetAsync(rootDir, mountPrefix, targetNames, results, deadlineMs) {
+  if (!rootDir || !fs.existsSync(rootDir)) return;
+  const rootNorm = normSlashes(rootDir);
+  const queue = [rootDir];
+  let ops = 0;
+
+  while (queue.length > 0) {
+    if (Date.now() > deadlineMs) return;
+    const dir = queue.pop();
+    let entries;
+    try {
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (ent.isDirectory()) {
+        if (!SKIP_DIRS.has(ent.name)) {
+          queue.push(path.join(dir, ent.name));
+        }
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      const lower = ent.name.toLowerCase();
+      if (!targetNames.has(lower)) continue;
+
+      const isUmap = lower.endsWith('.umap');
+      const fsPath = path.join(dir, ent.name);
+      const fsNorm = normSlashes(fsPath);
+      const rel = fsNorm.slice(rootNorm.length + 1);
+      const relNoExt = rel.slice(0, isUmap ? -5 : -7);
+      results.push({
+        fsPath,
+        packagePath: `${mountPrefix}/${relNoExt}`,
+        mountRoot: mountPrefix,
+        isMap: isUmap,
+      });
+    }
+    ops += 1;
+    if (ops % 32 === 0) {
+      await new Promise((r) => setImmediate(r));
+    }
+  }
+}
+
+export async function findAssetsByFilenameAsync(filename, projectRoots, { maxMs = 1500 } = {}) {
+  const targetLower = path.basename(String(filename || '')).toLowerCase();
+  if (!targetLower || !projectRoots) return [];
+
+  const targetNames = new Set([targetLower]);
+  if (!targetLower.endsWith('.uasset') && !targetLower.endsWith('.umap')) {
+    targetNames.add(`${targetLower}.uasset`);
+    targetNames.add(`${targetLower}.umap`);
+  }
+
+  const results = [];
+  const deadlineMs = Date.now() + maxMs;
+  await scanDirForTargetAsync(projectRoots.contentDir, '/Game', targetNames, results, deadlineMs);
+  if (Array.isArray(projectRoots.pluginRoots)) {
+    for (const pr of projectRoots.pluginRoots) {
+      if (Date.now() > deadlineMs) break;
+      await scanDirForTargetAsync(pr.contentDir, `/${pr.mountName}`, targetNames, results, deadlineMs);
+    }
+  }
+  return results;
 }
 
 export function computeFileHash(fsPath) {

@@ -68,7 +68,7 @@ function createMulticastSocket() {
   });
 }
 
-export async function discoverNodes({ timeoutMs = 900, settleMs = 50 } = {}) {
+export async function discoverNodes({ timeoutMs = 600, settleMs = 20, retryMs = 180 } = {}) {
   const localNodeId = crypto.randomUUID();
   let sock;
   try {
@@ -118,13 +118,28 @@ export async function discoverNodes({ timeoutMs = 900, settleMs = 50 } = {}) {
       if (!finished && nodes.size === 0) {
         sock.send(pingBuf, MULTICAST_PORT, MULTICAST_GROUP, () => {});
       }
-    }, 250);
+    }, retryMs);
 
     maxTimer = setTimeout(finish, timeoutMs);
   });
 }
 
-export async function runPython(nodeId, pythonCode, { timeoutMs = 8000, connectTimeoutMs = 0 } = {}) {
+// Serialize TCP command sessions per UE nodeId (UE Remote Execution handles one active TCP command session per editor)
+const nodeRunQueues = new Map();
+
+export function runPython(nodeId, pythonCode, options = {}) {
+  const prev = nodeRunQueues.get(nodeId) || Promise.resolve();
+  const next = prev.catch(() => {}).then(() => runPythonImmediate(nodeId, pythonCode, options));
+  const tracked = next.finally(() => {
+    if (nodeRunQueues.get(nodeId) === tracked) {
+      nodeRunQueues.delete(nodeId);
+    }
+  });
+  nodeRunQueues.set(nodeId, tracked);
+  return next;
+}
+
+async function runPythonImmediate(nodeId, pythonCode, { timeoutMs = 8000, connectTimeoutMs = 0 } = {}) {
   const localNodeId = crypto.randomUUID();
   const udpSock = await createMulticastSocket();
 
@@ -249,7 +264,7 @@ export async function runPython(nodeId, pythonCode, { timeoutMs = 8000, connectT
       }
       attempts += 1;
       sendOpen();
-    }, 350);
+    }, 180);
   });
 }
 
@@ -316,35 +331,150 @@ def _bring_ue_to_front():
         return False
 `;
 
-export async function getProjectRoots(nodeId) {
+const COLLECT_ROOTS_PY = `
+def _collect_project_roots():
+    import os, unreal
+    project_file = unreal.Paths.convert_relative_path_to_full(unreal.Paths.get_project_file_path())
+    project_dir = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_dir())
+    content_dir = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_content_dir())
+    plugins_dir = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_plugins_dir())
+    engine_content_dir = unreal.Paths.convert_relative_path_to_full(unreal.Paths.engine_content_dir())
+    project_name = os.path.splitext(os.path.basename(project_file))[0] if project_file else os.path.basename(project_dir.rstrip("/\\\\"))
+    plugin_roots = []
+    skip_dirs = {".git", ".svn", "Binaries", "Intermediate", "Saved", "Source", "Resources", "Content", "ThirdParty", "Shaders", "DerivedDataCache", "node_modules"}
+    if plugins_dir and os.path.isdir(plugins_dir):
+        base_depth = plugins_dir.rstrip("/\\\\").count(os.sep) + plugins_dir.rstrip("/\\\\").count("/")
+        for root, dirs, files in os.walk(plugins_dir):
+            uplugins = [f for f in files if f.lower().endswith(".uplugin")]
+            if uplugins:
+                mount_name = os.path.splitext(uplugins[0])[0]
+                p_content = os.path.join(root, "Content")
+                if os.path.isdir(p_content):
+                    plugin_roots.append({"mountName": mount_name, "contentDir": p_content.replace("\\\\", "/")})
+                dirs[:] = []
+                continue
+            cur_depth = (root.rstrip("/\\\\").count(os.sep) + root.rstrip("/\\\\").count("/")) - base_depth
+            if cur_depth >= 3:
+                dirs[:] = []
+                continue
+            dirs[:] = [d for d in dirs if d not in skip_dirs]
+    return {
+        "projectName": project_name,
+        "projectDir": project_dir.replace("\\\\", "/"),
+        "contentDir": content_dir.replace("\\\\", "/"),
+        "engineContentDir": engine_content_dir.replace("\\\\", "/"),
+        "pluginRoots": plugin_roots,
+    }
+`;
+
+export async function getProjectRoots(nodeId, { connectTimeoutMs = 700 } = {}) {
+  const py = `
+import json
+${COLLECT_ROOTS_PY}
+print("${JSON_SENTINEL}" + json.dumps(_collect_project_roots(), ensure_ascii=False))
+`;
+  const res = await runPython(nodeId, py, { connectTimeoutMs });
+  return extractSentinelJson(res);
+}
+
+export async function resolveAndFocusByName(
+  nodeId,
+  filename,
+  {
+    bringToFront = false,
+    autoFocusSingle = true,
+    includeRoots = true,
+    projectMounts = null,
+    connectTimeoutMs = 700,
+  } = {},
+) {
+  const knownMounts = Array.isArray(projectMounts) ? projectMounts : [];
   const py = `
 import json, os, unreal
-project_file = unreal.Paths.convert_relative_path_to_full(unreal.Paths.get_project_file_path())
-project_dir = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_dir())
-content_dir = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_content_dir())
-plugins_dir = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_plugins_dir())
-engine_content_dir = unreal.Paths.convert_relative_path_to_full(unreal.Paths.engine_content_dir())
-project_name = os.path.splitext(os.path.basename(project_file))[0] if project_file else os.path.basename(project_dir.rstrip("/\\\\"))
-plugin_roots = []
-if plugins_dir and os.path.isdir(plugins_dir):
-    for root, dirs, files in os.walk(plugins_dir):
-        dirs[:] = [d for d in dirs if d not in (".git", "Binaries", "Intermediate", "Saved", "Source", "Resources")]
-        uplugins = [f for f in files if f.lower().endswith(".uplugin")]
-        if uplugins:
-            mount_name = os.path.splitext(uplugins[0])[0]
-            p_content = os.path.join(root, "Content")
-            if os.path.isdir(p_content):
-                plugin_roots.append({"mountName": mount_name, "contentDir": p_content.replace("\\\\", "/")})
-            dirs[:] = []
-print("${JSON_SENTINEL}" + json.dumps({
-    "projectName": project_name,
-    "projectDir": project_dir.replace("\\\\", "/"),
-    "contentDir": content_dir.replace("\\\\", "/"),
-    "engineContentDir": engine_content_dir.replace("\\\\", "/"),
-    "pluginRoots": plugin_roots,
-}, ensure_ascii=False))
+${BRING_TO_FRONT_PY}
+${includeRoots ? COLLECT_ROOTS_PY : ''}
+raw_name = os.path.basename(${JSON.stringify(String(filename || ''))})
+lower_name = raw_name.lower()
+want_ext = ""
+if lower_name.endswith(".umap"):
+    want_ext = ".umap"
+    target_stem = lower_name[:-5]
+elif lower_name.endswith(".uasset"):
+    want_ext = ".uasset"
+    target_stem = lower_name[:-7]
+else:
+    target_stem = lower_name
+
+roots = _collect_project_roots() if ${includeRoots ? 'True' : 'False'} else None
+project_mounts = {"/game"}
+for m in ${JSON.stringify(knownMounts)}:
+    if m:
+        project_mounts.add(m.lower() if m.startswith("/") else "/" + m.lower())
+if roots:
+    for pr in roots.get("pluginRoots", []):
+        mn = pr.get("mountName", "")
+        if mn:
+            project_mounts.add("/" + mn.lower())
+
+ar = unreal.AssetRegistryHelpers.get_asset_registry()
+assets = ar.get_all_assets()
+seen_pkgs = set()
+project_hits = []
+other_hits = []
+
+for a in assets:
+    pkg = str(a.package_name)
+    if pkg.startswith("/Script/") or "/__ExternalActors__/" in pkg or "/__ExternalObjects__/" in pkg:
+        continue
+    slash_idx = pkg.rfind("/")
+    tail = pkg[slash_idx + 1:].lower() if slash_idx != -1 else pkg.lower()
+    if tail != target_stem:
+        continue
+    if pkg in seen_pkgs:
+        continue
+    cls = ""
+    try:
+        cls = str(a.asset_class_path.asset_name)
+    except Exception:
+        try:
+            cls = str(a.asset_class)
+        except Exception:
+            cls = ""
+    is_map = (cls == "World")
+    if want_ext == ".umap" and not is_map:
+        continue
+    if want_ext == ".uasset" and is_map:
+        continue
+    seen_pkgs.add(pkg)
+    folder = pkg[:slash_idx] if slash_idx > 0 else "/Game"
+    hit = {"packagePath": pkg, "folderPath": folder, "assetClass": cls, "isMap": is_map}
+    second_slash = pkg.find("/", 1)
+    mount = (pkg[:second_slash] if second_slash != -1 else pkg).lower()
+    if mount in project_mounts:
+        project_hits.append(hit)
+    else:
+        other_hits.append(hit)
+
+hits = project_hits if project_hits else other_hits
+focused = False
+brought = False
+if ${autoFocusSingle ? 'True' : 'False'} and len(hits) == 1:
+    pkg = hits[0]["packagePath"]
+    unreal.EditorAssetLibrary.sync_browser_to_objects([pkg])
+    focused = True
+    brought = _bring_ue_to_front() if ${bringToFront ? 'True' : 'False'} else False
+
+result = {
+    "ok": True,
+    "focused": focused,
+    "broughtToFront": brought,
+    "hits": hits,
+}
+if roots is not None:
+    result["roots"] = roots
+print("${JSON_SENTINEL}" + json.dumps(result, ensure_ascii=False))
 `;
-  const res = await runPython(nodeId, py);
+  const res = await runPython(nodeId, py, { connectTimeoutMs });
   return extractSentinelJson(res);
 }
 
